@@ -11,6 +11,9 @@ dependencies = [
     "scikit-learn",
     "imbalanced-learn",
     "matplotlib",
+    "seaborn",
+    "scipy",
+    "xgboost>=2.0",
 ]
 
 [build-system]

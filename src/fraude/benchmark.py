@@ -279,6 +279,28 @@ def summarize(results: dict[str, CVResult], metrics: list[str] = MAIN_METRICS) -
     return table[[f"{m}_{s}" for m in metrics for s in ("mean", "std")]]
 
 
+def paired_test(a: CVResult, b: CVResult, metric: str = "pr_auc",
+                test_train_ratio: float = 0.25) -> dict:
+    """Compare deux méthodes évaluées sur les MÊMES plis : test t corrigé de Nadeau et Bengio.
+
+    Les plis d'une CV répétée ne sont pas indépendants (entraînements qui se recouvrent), donc le
+    test t apparié classique est trop optimiste. La correction (Nadeau et Bengio, 2003 ; Bouckaert
+    et Frank, 2004) gonfle la variance : var × (1/J + n_test/n_train), avec J = nb de plis.
+    En 5 plis, n_test/n_train = 1/4.
+    """
+    from scipy import stats
+
+    key = ["repeat", "fold"]
+    d = (a.metrics.set_index(key)[metric] - b.metrics.set_index(key)[metric]).dropna()
+    J = len(d)
+    var = d.var(ddof=1)
+    if var == 0:
+        return {"diff_moy": d.mean(), "t": np.nan, "p_value": np.nan, "plis_a_gagne": int((d > 0).sum()), "J": J}
+    t = d.mean() / np.sqrt((1 / J + test_train_ratio) * var)
+    p = 2 * stats.t.sf(abs(t), df=J - 1)
+    return {"diff_moy": d.mean(), "t": t, "p_value": p, "plis_a_gagne": int((d > 0).sum()), "J": J}
+
+
 def format_summary(table: pd.DataFrame, digits: int = 3) -> pd.DataFrame:
     """Version lisible : « moyenne ± écart-type »."""
     metrics = [c[:-5] for c in table.columns if c.endswith("_mean")]

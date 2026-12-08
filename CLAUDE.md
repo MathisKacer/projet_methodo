@@ -8,8 +8,12 @@ L'enjeu n'est pas le meilleur score mais **comprendre et justifier** les choix.
 
 Langue du projet : **français** (code commenté, notebooks, rapport).
 
+**Raisonnements détaillés, pièges et journal des sessions : `docs/claude/`** (lire
+`docs/claude/README.md` ; mettre à jour `05_journal.md` et `02_decisions.md` en fin de session).
+
 ## Environnement
-- Onyxia / SSP Cloud, Python 3.13. Package installé en mode éditable : `pip install -e .`
+- Onyxia / SSP Cloud, Python 3.14. Package installé en mode éditable : `pip install -e .`
+  (à refaire à chaque nouveau service, puis **redémarrer le kernel**).
 - Code réutilisable dans `src/fraude/`. Notebooks dans `notebooks/` au **format script `# %%`**
   (cellules interactives VS Code / Jupytext, `# %% [markdown]` pour le texte) — pas de `.ipynb`.
 - Données : `data/` est dans `.gitignore` (+ `*.csv`, `*.parquet`, `*.zip`). **Ne jamais versionner les données.**
@@ -48,6 +52,16 @@ Langue du projet : **français** (code commenté, notebooks, rapport).
 - Le pod a un **quota de 15 CPU** (`nproc` affiche 128, mais ce sont les cœurs de la machine hôte). `evaluate` lance
   déjà 15 plis en parallèle → mettre `n_jobs=1` dans les modèles (sinon surcharge). Temps indicatifs :
   régression logistique ≈ 5 s ; Random Forest 200 arbres ≈ 4 à 7 min (≈ 1,3 s par arbre sur 180 000 lignes).
+
+## Modèles (`src/fraude/models.py`)
+- `make_logreg(class_weight=None)`, `make_rf(class_weight=None)`, `make_xgb(scale_pos_weight=1)` :
+  hyperparamètres **figés a priori, identiques pour toutes les stratégies** (cf. `docs/claude/02_decisions.md`, D6).
+  `n_jobs=1` par défaut (pour `evaluate`) ; passer `n_jobs=15` en `quick_evaluate`.
+- Temps par pli : LogReg 1 s, XGBoost 14 s, RF 200 arbres ≈ 8 min.
+- `fraude.strategies.build(modèle, stratégie, y_train)` → `(model, sampler)` pour
+  `STRATEGIES = ["sans", "poids", "ros", "smote", "rus"]` ; à passer à `make_pipeline(model, sampler)`.
+  Noms des résultats : `ref_<modèle>` (sans), `<modèle>_<stratégie>` sinon.
+- `benchmark.paired_test(res_a, res_b, metric)` : test t apparié corrigé (Nadeau et Bengio).
 
 ## Règles méthodologiques (à respecter dans tout le code)
 - Découpage train/test **stratifié, avant tout rééchantillonnage**, graine fixe.
@@ -109,12 +123,13 @@ tests statistiques appariés entre méthodes (test t corrigé de Nadeau et Bengi
 - [x] Plan d'étude
 - [x] EDA (`notebooks/01_eda.py`, figures dans `reports/figures/eda_*.png`)
 - [x] Protocole de benchmark (`src/fraude/benchmark.py`)
-- [ ] Premières expériences
+- [x] Modèles de référence sans traitement (`notebooks/02_modeles_reference.py`)
+- [x] 5 stratégies minimales × 3 modèles, équilibre 1:1 (`notebooks/03_strategies.py`)
+- [ ] Effet de `sampling_strategy`, seuil optimisé, typologie
 - [ ] Extensions, seuil/coûts, robustesse, explicabilité
 - [ ] Rapport
 
 ## Décisions prises
-<!-- Consigner ici chaque choix méthodologique et sa justification (date). -->
 - 2026-11-20 : doublons supprimés **avant** le split (risque de fuite train/test, aucune perte
   d'information car aucun doublon contradictoire). Loader : `drop_duplicates=True`.
 - 2026-11-20 : valeurs extrêmes **conservées** (92 % des fraudes ont une valeur extrême sur les
@@ -123,6 +138,21 @@ tests statistiques appariés entre méthodes (test t corrigé de Nadeau et Bengi
 - 2026-11-23 : `Time` brut **retiré** des variables (compteur monotone sur 2 jours, inutilisable
   en découpage temporel). L'heure relative (sin/cos) est une option, `use_hour=True`, à évaluer.
   Premier essai en régression logistique : aucun effet (PR-AUC 0,756 contre 0,755).
+- 2026-11-30 : hyperparamètres figés (pas de réglage par stratégie) ; XGBoost comme modèle de boosting.
+
+## Résultats de référence (sans traitement, CV 15 plis, seuil 0,5)
+- PR-AUC : LogReg 0,755 ± 0,046 ; RF 0,840 ± 0,039 ; XGBoost 0,852 ± 0,032. Arbres > LogReg sur 15/15 plis.
+- RF : ROC-AUC la plus basse (0,949) car ≈ 9 % des fraudes ont 0 vote → ROC et PR ne classent pas pareil.
+- Seuil 0,5 : très sous-optimal pour la LogReg (seuil oracle ≈ 0,1, F1 0,72 → 0,78), quasi optimal pour les arbres.
+- 69 fraudes du train sur 378 ratées par les trois modèles → cible de la typologie k-NN.
+
+## Résultats des stratégies (1:1, CV 15 plis)
+- PR-AUC : poids, ROS, SMOTE **indiscernables** de « sans » pour les 3 modèles (p > 0,24) ;
+  RUS **dégrade** (−0,10 à −0,15, 15/15 plis, p < 0,02).
+- Au seuil 0,5 : LogReg rééquilibrée → rappel 0,91, précision 0,06 (F1 0,72 → 0,11) ; arbres peu
+  affectés, sauf XGBoost + SMOTE (précision 0,95 → 0,64).
+- À nombre d'alertes égal, LogReg pondérée ≈ LogReg sans traitement à un seuil de 0,002 :
+  **le rééquilibrage agit comme un seuil implicite**, il n'améliore pas le classement.
 
 ## Constats clés de l'EDA (pour le rapport et l'interprétation)
 - Classifieur trivial : accuracy 0,998, balanced accuracy 0,5, rappel 0.
