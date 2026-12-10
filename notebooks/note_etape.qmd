@@ -1,0 +1,179 @@
+# Apprentissage sur données fortement déséquilibrées : comparaison des méthodes de rééquilibrage pour la détection de fraudes bancaires
+
+# 1. Analyse de la base de données et enjeu du sujet
+
+## 1.1 Présentation de la base de données
+L’objectif de notre étude est de comprendre et de comparer différentes méthodes de rééquilibrage des classes dans le cadre d'un problème de détection de fraudes bancaires. Nous disposons du jeu de données *Credit Card Fraud Detection*, qui contient 284 807 transactions bancaires réalisées par des porteurs de cartes européens sur une période de deux jours en septembre 2013.
+
+Ce jeu de données comporte 31 variables. Une variable cible, « Class », qui permet de distinguer les transactions frauduleuses et les transactions légitimes. Le jeu de données comporte ensuite 28 variables anonymisées (V1 à V28). Elles correspondent aux composantes principales issues d'une analyse en composantes principales (ACP) appliquée au données initiales. Enfin, le jeu de données comporte deux variables interprétables : « Time » et « Amount ». La première représente le nombre de secondes écoulées depuis la première transaction enregistrée dans le jeu de données, tandis que la seconde correspond au montant de la transaction bancaire.
+
+## 1.2 Une base de données très fortement déséquilibrée 
+La base de données présente un déséquilibre très important entre les deux classes. En effet, les transactions frauduleuses représentent initialement seulement 0,172 % des observations. Un prétraitement des données a été nécessaire, notamment pour supprimer les doublons. Cette étape est essentielle car elle permet d'éviter une fuite d'information, c'est-à-dire qu'une observation se trouve à la fois dans l'échantillon d'entrainement et de test et mener à une évaluation artificiellement optimiste de nos modèles. Après ce traitement, le jeu de données comporte 473 transactions frauduleuses.
+
+```{python}
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.stats import ks_2samp
+from sklearn.feature_selection import mutual_info_classif
+from sklearn.manifold import TSNE
+from sklearn.metrics import (accuracy_score, balanced_accuracy_score, f1_score,
+                             precision_score, recall_score)
+from sklearn.preprocessing import StandardScaler
+
+from fraude.data import FEATURES, PCA_FEATURES, PROJECT_ROOT, TARGET, load_creditcard
+
+SEED = 42
+FIG_DIR = PROJECT_ROOT / "reports" / "figures"
+FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+sns.set_theme(style="whitegrid", context="notebook")
+pd.set_option("display.float_format", lambda x: f"{x:,.4f}")
+PALETTE = {0: "#4C72B0", 1: "#C44E52"}
+LABELS = {0: "Légitime", 1: "Fraude"}
+
+def save(fig, name):
+    fig.savefig(FIG_DIR / f"eda_{name}.png", dpi=150, bbox_inches="tight")
+
+df = load_creditcard()
+df.shape
+```
+
+```{python}
+dup_mask = df.duplicated(keep="first")
+in_dup_group = df.duplicated(keep=False)
+contradictory = (df.groupby(FEATURES)[TARGET].nunique() > 1).sum()
+
+# Suppression des doublons
+df_clean = df.loc[~dup_mask].copy()
+
+pd.Series({
+    "Lignes excédentaires (copies)": int(dup_mask.sum()),
+    "  dont fraudes": int(df.loc[dup_mask, TARGET].sum()),
+    "Lignes appartenant à un groupe de doublons": int(in_dup_group.sum()),
+    "Groupes à classes contradictoires": int(contradictory),
+    "Taille après dédoublonnage": len(df_clean),
+    "Fraudes après dédoublonnage": int(df_clean[TARGET].sum()),
+}).to_frame("valeur")
+```
+
+
+```{python}
+counts = df_clean[TARGET].value_counts().rename(index=LABELS)
+pd.DataFrame({"effectif": counts, "proportion": counts / len(df_clean)})
+fig, ax = plt.subplots(figsize=(6, 3.5))
+bars = ax.bar(counts.index, counts.values, color=[PALETTE[0], PALETTE[1]])
+ax.set_yscale("log")
+ax.bar_label(bars, labels=[f"{v:,}\n({v/len(df):.3%})" for v in counts.values])
+ax.set_ylabel("Nombre de transactions (échelle log)")
+ax.set_title(f"Ratio légitime / fraude ≈ {counts.iloc[0] / counts.iloc[1]:.0f} : 1")
+ax.set_ylim(top=2e6)
+save(fig, "desequilibre"); plt.show()
+```
+
+## 1.3 Le choix des critère d'évaluation des modèles
+
+Un critère couramment utilisé pour évaluer les performances d'un modèle de classification est l'*accuracy*. Il s'agit de la proportion de prédictions correctement réalisées parmi l'ensemble des observations évaluées (ensemble des vrai positifs classés comme positifs par notre modèle et des vrais négatifs classés comme négatif par notre modèle).
+
+Cependant, l'objectif principal de nos modèles est de détecter efficacement les transactions frauduleuses. Dans notre contexte de fort déséquilibre entre les deux classes, l'accuracy devient alors insuffisante. En effet, un modèle prédisant par exemple systématiquement que toutes les transactions sont légitimes obtiendrait une *accuracy* excellente supérieure à 99,8 %, sans pour autant détecter la moindre fraude. Ainsi, bien que cette métrique fournisse une première indication sur les performances globales du modèle, elle ne permet pas, à elle seule, d'évaluer sa capacité à identifier les transactions frauduleuses.
+
+D'autres métriques sont alors essentielles à l'évaluation de notre modèle. Notamment la sensibilité qui correspond à la proportion de fraudes réellement détectées parmis toutes les fraudes. la précision qui correspond quant à elle à la proportion de fraudes réelles parmis les transactions prédites comme frauduleuses. Ou encore le F1-score qui est une moyenne harmonique entre la précision et la sensibilité. Il est particulièrement utile dans notre cas car il pénalise les déséquilibres entre détection des fraudes et détection des transactions légitimes. 
+
+Dans notre exemple, le F1-score notamment nous permet de conclure à l'insufissance de notre modèle : 
+
+```{python}
+y = df_clean[TARGET]
+y_trivial = np.zeros_like(y)
+pd.Series({
+    "accuracy": accuracy_score(y, y_trivial),
+    "balanced accuracy": balanced_accuracy_score(y, y_trivial),
+    "précision (fraude)": precision_score(y, y_trivial, zero_division=0),
+    "sensibilité (fraude)": recall_score(y, y_trivial),
+    "F1 (fraude)": f1_score(y, y_trivial),
+}).to_frame("classifieur trivial")
+```
+
+## 1.4 Identification de signaux potentiellement prédictifs de la fraude
+
+### 1.4.1 Grâce aux variables interprétables
+
+L'analyse exploratoire permet de mettre en évidence plusieurs différences entre les transactions frauduleuses et les transactions légitimes, qui laissent supposer l'existence d'un signal discriminant exploitable par les modèles de classification.
+
+Tout d'abord, l'étude de la variable « Amount » révèle que les transactions frauduleuses présentent un montant médian plus faible, mais une moyenne plus élevée que les transactions légitimes. Cette différence suggère une distribution particulière, caractérisée par une coexistence de montants très faibles et de montants plus élevés. En effet, le montant maximal observé parmi les fraudes atteint 2 126 € (contre près de 26 000€ pour les transactions légitimes). 
+
+```{python}
+amount_stats = df_clean.groupby(TARGET)["Amount"].describe(percentiles=[.25, .5, .75, .95, .99])
+amount_stats.index = amount_stats.index.map(LABELS)
+amount_stats["part montant = 0"] = df.groupby(TARGET)["Amount"].apply(lambda s: (s == 0).mean()).values
+amount_stats["skewness"] = df.groupby(TARGET)["Amount"].skew().values
+amount_stats.T
+```
+
+Par ailleurs, les transactions frauduleuses présentent une proportion plus importante de montants nuls (5.49% contre 0.63%), ce qui constitue une autre caractéristique potentiellement discriminante.
+
+La variable « Time » apporte également des éléments intéressants. L'étude du nombre de transactions selon l'heure de la journée montre que l'activité bancaire diminue fortement durant la nuit (entre minuit et 7 heures du matin), contrairement au nombre de fraudes. En effet, le nombre de transactions frauduleuses ne diminue pas dans les mêmes proportions.On observe ainsi une augmentation marquée du taux de fraude durant cette période, qui atteint 1 à 1,5 %, contre environ 0,17 % en moyenne sur l'ensemble du jeu de données. Le taux de fraude durant la nuit apparaît 6 à 8 fois supérieur à la moyenne. Ces premières observations suggèrent que certaines caractéristiques des transactions pourraient permettre de distinguer les opérations frauduleuses des opérations légitimes. Toutefois, ces résultats doivent être interprétés avec prudence : le jeu de données ne couvre que deux jours de transactions, ce qui ne permet pas de vérifier si les variations horaires observées correspondent à un comportement récurrent ou à une particularité de cette période.
+
+```{python}
+df_clean["hour"] = (df_clean["Time"] // 3600 % 24).astype(int)
+by_hour = df_clean.groupby("hour")[TARGET].agg(transactions="size", fraudes="sum", taux="mean")
+
+fig, ax1 = plt.subplots(figsize=(11, 4))
+ax1.bar(by_hour.index, by_hour["transactions"], color=PALETTE[0], alpha=.5, label="transactions")
+ax1.set(xlabel="heure relative (modulo 24 h)", ylabel="nombre de transactions")
+ax2 = ax1.twinx()
+ax2.plot(by_hour.index, by_hour["taux"] * 100, color=PALETTE[1], marker="o", label="taux de fraude")
+ax2.axhline(y.mean() * 100, color=PALETTE[1], ls="--", lw=1)
+ax2.set_ylabel("taux de fraude (%)"); ax2.grid(False)
+h1, l1 = ax1.get_legend_handles_labels(); h2, l2 = ax2.get_legend_handles_labels()
+ax1.legend(h1 + h2, l1 + l2, loc="upper right")
+ax1.set_title("Volume et taux de fraude par heure (tirets : taux moyen)")
+save(fig, "time"); plt.show()
+by_hour.T
+```
+
+
+### Grâce à la structure des données
+
+Les variables explicatives V1 à V28 sont issues d'une transformation par analyse en composantes principales (ACP). Les données sont donc anonymisées ce qui limite leur interprétation individuelle. Cependant, elles représentent des variables numériques synthétiques exploitables par les algorithmes d'apprentissage statistique.
+
+Pour identifier les variables les plus susceptibles de contribuer à la détection des transactions frauduleuses, nous avons étudié les différences de distribution entre les deux classes pour chacune des variables explicatives. 
+POur cela nous avons observé trois indicateurs : l'écart des moyennes standardisées, la statistique de Kolmogorov-Smirnov (KS) et l'information mutuelle.
+
+L'écart de moyennes standardisé mesure la différence entre les moyennes des deux classes, rapportée à un écart-type de référence. Plus la valeur est élevée plus il y a une différence importante entre les moyennes des transactions frauduleuses et légitimes. Cet indicateur reste toutefois sensible aux valeurs extrêmes et ne permet pas de détecter toutes les différences de distribution.
+
+La statistique de Kolmogorov-Smirnov mesure l'écart maximal entre les fonctions de répartition des deux classes. Comprise entre 0 et 1, elle permet d'évaluer dans quelle mesure les distributions d'une variable diffèrent entre les transactions frauduleuses et légitimes, sans se limiter à une comparaison des moyennes.
+
+Enfin, l'information mutuelle permet de mesurer la quantité d'information apportée par une variable sur la classe à prédire. Contrairement aux indicateurs précédents, elle peut également détecter des relations non linéaires ou non monotones entre une variable explicative et la présence d'une fraude.
+
+```{python}
+fraud, legit = df_clean[df_clean[TARGET] == 1], df_clean[df_clean[TARGET] == 0]
+cols = FEATURES + ["hour"]
+mi = mutual_info_classif(df[cols], y, discrete_features=[c == "hour" for c in cols],
+                         random_state=SEED, n_jobs=-1)
+sep = pd.DataFrame({
+    "écart moy. std": [abs(fraud[c].mean() - legit[c].mean()) / df[c].std() for c in cols],
+    "KS": [ks_2samp(fraud[c], legit[c]).statistic for c in cols],
+    "info. mutuelle": mi,
+}, index=cols).sort_values("KS", ascending=False)
+
+p = y.mean()
+H_class = -(p * np.log(p) + (1 - p) * np.log(1 - p))
+sep["IM / H(Class)"] = sep["info. mutuelle"] / H_class
+print(f"Entropie de Class : {H_class:.4f} nats (borne supérieure de l'information mutuelle)")
+sep.style.background_gradient(cmap="Reds").format("{:.3f}")
+
+```
+
+Les résultats mettent en évidence un petit groupe de variables particulièrement discriminantes, notamment V14, V10, V12, V4, V11, V17 et V3. Plusieurs d'entre elles présentent une statistique KS supérieure à 0,7, ce qui traduit des différences de distribution très marquées entre les deux classes. On observe notamment que les transactions frauduleuses sont davantage associées à des valeurs extrêmes négatives pour V14, V12, V10 et V17, et à des valeurs extrêmes positives pour V4 et V11.
+
+À l'inverse, certaines variables, comme V13, V15, V22, V25 et V26, présentent des distributions très proches entre les transactions frauduleuses et légitimes. Elles semblent donc apporter moins d'informations pour distinguer individuellement les deux classes.
+
+Cette analyse permet ainsi d'identifier les variables qui semblent contenir le plus de signal discriminant. Elle constituera également un point de comparaison pour l'interprétation des modèles : nous pourrons notamment examiner si les variables identifiées comme les plus discriminantes jouent effectivement un rôle important dans les prédictions des modèles développés.
+
+
+Enfin, une visualisation t-SNE (*t-distributed Stochastic Neighbor Embedding*) nous a permis d'explorer la structure des données afin d'étudier la séaration entre les deux classes. Il s'agit d'une technique de réduction de dimension qui permet de représenter les observations dans un espace bidimensionnel, en cherchant à préserver les proximités entre les observations initialement similaires. Autrement dit, les points proches sur le graphique sont ceux qui présentent des caractéristiques proches. 
+
+La visualisation obtenue met en évidence un regroupement distinct d'une grande partie des transactions frauduleuses. Toutefois, une proportion plus réduite de fraudes apparaît dispersée au milieu des transactions légitimes. Cette répartition suggère l'existence d'un signal discriminant exploitable par les modèles de classification. On peut supposer que les fraudes regroupées et relativement isolées des transactions légitimes seront plus facilement identifiables, tandis que celles situées au sein des groupes de transactions légitimes représenteraient une difficulté de détection plus important pour les modèles.
+
+![Répartition des transactions](reports/eda_tsne.png)
