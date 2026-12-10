@@ -1,4 +1,16 @@
-# Apprentissage sur données fortement déséquilibrées : comparaison des méthodes de rééquilibrage pour la détection de fraudes bancaires
+---
+title: "Apprentissage sur données fortement déséquilibrées : comparaison des méthodes de rééquilibrage pour la détection de fraudes bancaires"
+subtitle: "Note d'étape"
+lang: fr
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  echo: false
+jupyter: python3
+---
 
 # 1. Analyse de la base de données et enjeu du sujet
 
@@ -65,7 +77,7 @@ pd.DataFrame({"effectif": counts, "proportion": counts / len(df_clean)})
 fig, ax = plt.subplots(figsize=(6, 3.5))
 bars = ax.bar(counts.index, counts.values, color=[PALETTE[0], PALETTE[1]])
 ax.set_yscale("log")
-ax.bar_label(bars, labels=[f"{v:,}\n({v/len(df):.3%})" for v in counts.values])
+ax.bar_label(bars, labels=[f"{v:,}\n({v/len(df_clean):.3%})" for v in counts.values])
 ax.set_ylabel("Nombre de transactions (échelle log)")
 ax.set_title(f"Ratio légitime / fraude ≈ {counts.iloc[0] / counts.iloc[1]:.0f} : 1")
 ax.set_ylim(top=2e6)
@@ -105,12 +117,12 @@ Tout d'abord, l'étude de la variable « Amount » révèle que les transactions
 ```{python}
 amount_stats = df_clean.groupby(TARGET)["Amount"].describe(percentiles=[.25, .5, .75, .95, .99])
 amount_stats.index = amount_stats.index.map(LABELS)
-amount_stats["part montant = 0"] = df.groupby(TARGET)["Amount"].apply(lambda s: (s == 0).mean()).values
-amount_stats["skewness"] = df.groupby(TARGET)["Amount"].skew().values
+amount_stats["part montant = 0"] = df_clean.groupby(TARGET)["Amount"].apply(lambda s: (s == 0).mean()).values
+amount_stats["skewness"] = df_clean.groupby(TARGET)["Amount"].skew().values
 amount_stats.T
 ```
 
-Par ailleurs, les transactions frauduleuses présentent une proportion plus importante de montants nuls (5.49% contre 0.63%), ce qui constitue une autre caractéristique potentiellement discriminante.
+Par ailleurs, les transactions frauduleuses présentent une proportion plus importante de montants nuls (5,29 % contre 0,63 %), ce qui constitue une autre caractéristique potentiellement discriminante.
 
 La variable « Time » apporte également des éléments intéressants. L'étude du nombre de transactions selon l'heure de la journée montre que l'activité bancaire diminue fortement durant la nuit (entre minuit et 7 heures du matin), contrairement au nombre de fraudes. En effet, le nombre de transactions frauduleuses ne diminue pas dans les mêmes proportions.On observe ainsi une augmentation marquée du taux de fraude durant cette période, qui atteint 1 à 1,5 %, contre environ 0,17 % en moyenne sur l'ensemble du jeu de données. Le taux de fraude durant la nuit apparaît 6 à 8 fois supérieur à la moyenne. Ces premières observations suggèrent que certaines caractéristiques des transactions pourraient permettre de distinguer les opérations frauduleuses des opérations légitimes. Toutefois, ces résultats doivent être interprétés avec prudence : le jeu de données ne couvre que deux jours de transactions, ce qui ne permet pas de vérifier si les variations horaires observées correspondent à un comportement récurrent ou à une particularité de cette période.
 
@@ -149,10 +161,10 @@ Enfin, l'information mutuelle permet de mesurer la quantité d'information appor
 ```{python}
 fraud, legit = df_clean[df_clean[TARGET] == 1], df_clean[df_clean[TARGET] == 0]
 cols = FEATURES + ["hour"]
-mi = mutual_info_classif(df[cols], y, discrete_features=[c == "hour" for c in cols],
+mi = mutual_info_classif(df_clean[cols], y, discrete_features=[c == "hour" for c in cols],
                          random_state=SEED, n_jobs=-1)
 sep = pd.DataFrame({
-    "écart moy. std": [abs(fraud[c].mean() - legit[c].mean()) / df[c].std() for c in cols],
+    "écart moy. std": [abs(fraud[c].mean() - legit[c].mean()) / df_clean[c].std() for c in cols],
     "KS": [ks_2samp(fraud[c], legit[c]).statistic for c in cols],
     "info. mutuelle": mi,
 }, index=cols).sort_values("KS", ascending=False)
@@ -176,4 +188,325 @@ Enfin, une visualisation t-SNE (*t-distributed Stochastic Neighbor Embedding*) n
 
 La visualisation obtenue met en évidence un regroupement distinct d'une grande partie des transactions frauduleuses. Toutefois, une proportion plus réduite de fraudes apparaît dispersée au milieu des transactions légitimes. Cette répartition suggère l'existence d'un signal discriminant exploitable par les modèles de classification. On peut supposer que les fraudes regroupées et relativement isolées des transactions légitimes seront plus facilement identifiables, tandis que celles situées au sein des groupes de transactions légitimes représenteraient une difficulté de détection plus important pour les modèles.
 
-![Répartition des transactions](reports/eda_tsne.png)
+![Répartition des transactions](../reports/figures/eda_tsne.png)
+
+# 2. Protocole d'évaluation
+
+## 2.1 Découpage des données et validation croisée
+
+Avant tout traitement, le jeu de données dédoublonné est séparé en un échantillon d'entraînement (80 %) et un échantillon de test (20 %). Ce découpage est **stratifié**, c'est-à-dire qu'il conserve la même proportion de fraudes dans les deux échantillons, et réalisé avec une graine fixe pour être reproductible. L'échantillon de test est mis de côté : il ne sera utilisé qu'une seule fois, à la fin de l'étude, pour évaluer les modèles retenus. Tous les résultats présentés dans cette note sont donc obtenus sur l'échantillon d'entraînement uniquement.
+
+```{python}
+from sklearn.metrics import precision_recall_curve
+
+from fraude.benchmark import CVResult, compute_metrics, load_split, paired_test, summarize
+from fraude.strategies import LABELS as STRAT_LABELS
+from fraude.strategies import STRATEGIES
+
+split = load_split()
+split.describe()
+```
+
+L'échantillon d'entraînement ne contient que 378 fraudes. Pour comparer les modèles, nous utilisons une **validation croisée stratifiée répétée** : l'échantillon d'entraînement est découpé en 5 plis, chaque pli servant tour à tour de validation pendant que le modèle est entraîné sur les 4 autres, et l'opération est répétée 3 fois avec des découpages différents. On obtient ainsi 15 évaluations par modèle, ce qui permet de mesurer la variabilité des résultats. Celle-ci est importante : chaque pli de validation ne contient qu'environ 76 fraudes, si bien qu'une seule fraude détectée en plus ou en moins fait varier le rappel de plus d'un point.
+
+Les **mêmes plis** sont utilisés pour tous les modèles et toutes les stratégies. Les comparaisons sont donc *appariées* : on compare deux méthodes pli par pli, ce qui élimine la part de variabilité due à la difficulté propre de chaque pli. Pour tester si un écart est significatif, nous utilisons le test t apparié corrigé de Nadeau et Bengio (2003). Ce test tient compte du fait que les 15 évaluations ne sont pas indépendantes (les échantillons d'entraînement de deux plis se recouvrent à 75 %), ce qu'un test t classique ignorerait, avec pour conséquence des conclusions trop optimistes.
+
+## 2.2 Prétraitement
+
+Toutes les étapes de transformation des données sont regroupées dans un *pipeline*, ajusté uniquement sur les plis d'entraînement :
+
+1. la variable « Amount » est transformée par $\log(1 + x)$ pour réduire sa forte asymétrie ;
+2. toutes les variables sont standardisées (centrées et réduites) ;
+3. la méthode de rééchantillonnage est éventuellement appliquée ;
+4. le modèle est entraîné.
+
+La variable « Time » brute est retirée : c'est un compteur qui augmente sur les deux jours, et non une caractéristique de la transaction. Le point essentiel de ce protocole est que le **rééchantillonnage n'est appliqué qu'aux données d'entraînement de chaque pli**. Le pli de validation conserve la distribution réelle (0,17 % de fraudes). Rééchantillonner avant le découpage ferait apparaître dans la validation des fraudes dupliquées ou synthétiques construites à partir de fraudes d'entraînement, et fausserait l'évaluation.
+
+## 2.3 Les trois modèles
+
+Le sujet demande de distinguer l'effet de l'algorithme de classification de celui de la stratégie de rééquilibrage. Nous avons donc retenu trois modèles de natures différentes :
+
+| Modèle | Nature | Réglages (figés) |
+|---|---|---|
+| Régression logistique | linéaire, interprétable | pénalité L2, C = 1 |
+| Random Forest | non linéaire, moyenne de nombreux arbres indépendants (*bagging*) | 200 arbres complets |
+| XGBoost | non linéaire, arbres construits successivement pour corriger les erreurs des précédents (*boosting*) | 300 arbres de profondeur 6, pas de 0,05 |
+
+Les hyperparamètres sont fixés a priori, à des valeurs usuelles, et sont **identiques pour toutes les stratégies**. Optimiser les réglages séparément pour chaque couple (modèle, stratégie) mélangerait l'effet du réglage et celui du rééquilibrage.
+
+Le critère principal de comparaison est l'**aire sous la courbe précision-rappel** (PR-AUC, ou *average precision*). Elle mesure la capacité du modèle à placer les fraudes en tête de son classement, indépendamment du seuil de décision. Contrairement à l'aire sous la courbe ROC, elle reste exigeante lorsque les fraudes sont très rares, car elle repose sur la précision : une valeur de référence obtenue au hasard vaut 0,0017 (la proportion de fraudes), contre 0,5 pour la ROC-AUC. Nous rapportons aussi la précision, le rappel et le F1 au seuil de 0,5, qui décrivent la décision effectivement prise par le modèle.
+
+
+# 3. Les modèles de référence, sans traitement du déséquilibre
+
+## 3.1 Résultats
+
+Nous avons d'abord entraîné les trois modèles sur les données originales, sans aucune correction du déséquilibre. Ils constituent le point de comparaison de toutes les stratégies.
+
+```{python}
+MODELES = ["logreg", "rf", "xgb"]
+MODEL_LABELS = {"logreg": "Régression logistique", "rf": "Random Forest", "xgb": "XGBoost"}
+MODEL_COLORS = {"logreg": "#4C72B0", "rf": "#55A868", "xgb": "#C44E52"}
+STRAT_COLORS = dict(zip(STRATEGIES, ["#4C4C4C", "#8172B3", "#DD8452", "#C44E52", "#55A868"]))
+
+def nom(m, s):
+    return f"ref_{m}" if s == "sans" else f"{m}_{s}"
+
+# Résultats de validation croisée sauvegardés par les notebooks 02 et 03 (aucun réentraînement)
+results = {(m, s): CVResult.load(nom(m, s)) for m in MODELES for s in STRATEGIES}
+
+def oof(res, repeat=0):
+    """Prédictions hors pli d'une répétition : chaque transaction du train prédite une fois."""
+    return res.predictions.query("repeat == @repeat")
+
+def tableau(cles, metriques):
+    t = summarize({c: results[c] for c in cles}, metriques)
+    return pd.DataFrame({m: t[f"{m}_mean"].map("{:.3f}".format) + " ± " + t[f"{m}_std"].map("{:.3f}".format)
+                         for m in metriques})
+
+ref = tableau([(m, "sans") for m in MODELES], ["pr_auc", "roc_auc", "precision", "recall", "f1"])
+ref.index = [MODEL_LABELS[m] for m in MODELES]
+ref.columns = ["PR-AUC", "ROC-AUC", "Précision @0,5", "Rappel @0,5", "F1 @0,5"]
+ref["Temps / pli (s)"] = [round(results[(m, "sans")].metrics["fit_time_s"].mean(), 1) for m in MODELES]
+ref
+```
+
+Sans aucun traitement, le niveau de performance est déjà élevé, en particulier pour les modèles à base d'arbres (PR-AUC ≈ 0,85, F1 ≈ 0,86). La régression logistique est nettement en retrait (PR-AUC 0,755), ce qui suggère que la frontière entre fraudes et transactions légitimes n'est pas linéaire.
+
+On remarque que la ROC-AUC et la PR-AUC ne classent pas les modèles de la même façon : la Random Forest a la plus mauvaise ROC-AUC (0,949), mais une PR-AUC proche de celle de XGBoost. Environ 9 % des fraudes ne reçoivent aucun vote des arbres de la forêt (probabilité prédite égale à 0). Elles sont alors à égalité avec la masse des transactions légitimes, ce qui pénalise la courbe ROC dans la zone des seuils très bas. Cette zone, où presque toutes les transactions seraient signalées, n'a aucun intérêt opérationnel. La PR-AUC, centrée sur le haut du classement, n'en tient presque pas compte. C'est une illustration concrète de la raison pour laquelle la PR-AUC est préférable dans un contexte très déséquilibré (Saito et Rehmsmeier, 2015).
+
+## 3.2 Variabilité et comparaison appariée
+
+```{python}
+pr = pd.DataFrame({m: results[(m, "sans")].metrics.set_index(["repeat", "fold"])["pr_auc"] for m in MODELES})
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+for _, row in pr.iterrows():
+    axes[0].plot(range(len(row)), row.values, color="grey", alpha=0.3, lw=1)
+for i, m in enumerate(MODELES):
+    axes[0].scatter(np.full(len(pr), i), pr[m], color=MODEL_COLORS[m], zorder=3)
+axes[0].set(xticks=range(3), xticklabels=[MODEL_LABELS[m] for m in MODELES], ylabel="PR-AUC",
+            title="PR-AUC par pli (traits gris : même pli)")
+
+diffs = pd.DataFrame({"XGBoost − LogReg": pr["xgb"] - pr["logreg"],
+                      "RF − LogReg": pr["rf"] - pr["logreg"],
+                      "XGBoost − RF": pr["xgb"] - pr["rf"]})
+sns.boxplot(data=diffs, ax=axes[1], color="lightgrey")
+sns.stripplot(data=diffs, ax=axes[1], color="black", size=4)
+axes[1].axhline(0, color="red", lw=1)
+axes[1].set_title("Différences de PR-AUC appariées (15 plis)")
+fig.tight_layout(); plt.show()
+```
+
+La PR-AUC varie d'un pli à l'autre (de l'ordre de ± 0,04), ce qui reflète le petit nombre de fraudes par pli. En revanche, les traits gris montrent que les variations sont communes aux trois modèles : certains plis sont plus difficiles que d'autres pour tous. La comparaison appariée est donc beaucoup plus précise. Les deux modèles d'arbres battent la régression logistique sur les 15 plis (+0,09 à +0,10 de PR-AUC). L'écart entre XGBoost et la Random Forest est en revanche faible (+0,012 en moyenne) et n'est pas significatif.
+
+## 3.3 Le seuil de 0,5 est-il adapté ?
+
+Un classifieur probabiliste attribue à chaque transaction une probabilité de fraude ; la décision « fraude » est prise lorsque cette probabilité dépasse un seuil, par défaut 0,5. Ce choix n'a rien d'évident lorsque les classes sont déséquilibrées : un modèle entraîné sur 0,17 % de fraudes apprend qu'une fraude est a priori très improbable, et attribue des probabilités faibles aux fraudes ambiguës.
+
+```{python}
+fig, axes = plt.subplots(1, 3, figsize=(15, 4), sharey=True)
+rows = []
+for ax, m in zip(axes, MODELES):
+    p = oof(results[(m, "sans")])
+    prec, rec, thr = precision_recall_curve(p["y_true"], p["proba"])
+    f1 = 2 * prec * rec / np.clip(prec + rec, 1e-12, None)
+    ax.plot(thr, prec[:-1], label="précision")
+    ax.plot(thr, rec[:-1], label="rappel")
+    ax.plot(thr, f1[:-1], label="F1", color="black")
+    best = np.argmax(f1[:-1])
+    ax.axvline(0.5, color="grey", ls="--", lw=1)
+    ax.axvline(thr[best], color="red", ls=":", lw=1)
+    ax.set(xscale="log", xlabel="Seuil (échelle log)", title=MODEL_LABELS[m])
+    m05, mb = compute_metrics(p["y_true"], p["proba"], 0.5), compute_metrics(p["y_true"], p["proba"], thr[best])
+    rows.append({"modèle": MODEL_LABELS[m], "F1 @0,5": m05["f1"], "seuil oracle": thr[best],
+                 "F1 @oracle": mb["f1"], "rappel @0,5": m05["recall"], "rappel @oracle": mb["recall"]})
+axes[0].set_ylabel("Valeur"); axes[0].legend()
+fig.tight_layout(); plt.show()
+pd.DataFrame(rows).set_index("modèle").round(3)
+```
+
+Le « seuil oracle » (en pointillés rouges) est celui qui maximise le F1 sur les prédictions de validation. Il est choisi sur les données mêmes qui servent à l'évaluer : il est donc optimiste, et sert seulement à mesurer ce que l'on perd en conservant 0,5. Le seuil de 0,5 coûte surtout à la régression logistique : son F1 passe de 0,72 à 0,78 avec un seuil d'environ 0,1, et son rappel de 0,61 à 0,78. Pour les arbres, 0,5 est presque optimal (gain de F1 inférieur à 0,01). Le choix du seuil sera traité explicitement dans la suite de l'étude, sur des données de validation.
+
+## 3.4 Les modèles ratent-ils les mêmes fraudes ?
+
+```{python}
+detect = pd.DataFrame({MODEL_LABELS[m]: oof(results[(m, "sans")]).query("y_true == 1").set_index("index")["proba"] >= 0.5
+                       for m in MODELES})
+profil = detect.apply(lambda r: " + ".join(k for k in detect.columns if r[k]) or "aucun modèle", axis=1)
+profil.value_counts().rename("nombre de fraudes").to_frame().assign(
+    part=lambda d: (d["nombre de fraudes"] / len(detect)).round(3)).rename_axis("détectée par")
+```
+
+Sur les 378 fraudes de l'échantillon d'entraînement, 69 (18 %) ne sont détectées par aucun des trois modèles au seuil de 0,5. Les modèles ratent donc en grande partie les mêmes fraudes. Cela suggère que ces fraudes sont intrinsèquement difficiles à détecter, et pas seulement mal traitées par un algorithme particulier. Ce résultat rejoint l'observation faite sur la visualisation t-SNE : une partie des fraudes est noyée parmi les transactions légitimes.
+
+
+# 4. Les méthodes de rééchantillonnage
+
+## 4.1 Principe des stratégies comparées
+
+Nous avons comparé, pour chacun des trois modèles, cinq façons de traiter le déséquilibre. Dans les quatre stratégies de rééquilibrage, on vise l'équilibre complet entre les classes (autant de fraudes que de transactions légitimes), qui est le réglage par défaut des bibliothèques.
+
+| Stratégie | Principe | Effet sur l'échantillon d'entraînement | Risque principal |
+|---|---|---|---|
+| **Sans traitement** | référence | aucun | le modèle apprend qu'une fraude est très improbable |
+| **Pondération des classes** | une erreur sur une fraude coûte environ 600 fois plus qu'une erreur sur une transaction légitime | aucun : seule la fonction de perte change | probabilités surestimées |
+| **Sur-échantillonnage aléatoire** (ROS) | des fraudes sont tirées au hasard et **dupliquées** jusqu'à l'équilibre | ≈ 181 000 fraudes, mais seulement 302 distinctes | surapprentissage : chaque fraude est vue ≈ 600 fois |
+| **SMOTE** | des fraudes **synthétiques** sont créées par interpolation entre une fraude et l'une de ses 5 plus proches voisines frauduleuses | ≈ 181 000 fraudes, presque toutes inventées | fraudes synthétiques placées dans des zones légitimes |
+| **Sous-échantillonnage aléatoire** (RUS) | des transactions légitimes sont **supprimées** au hasard jusqu'à l'équilibre | ≈ 600 transactions au total, 99,8 % des légitimes écartées | perte d'information sur la classe légitime |
+
+Pour la régression logistique et la Random Forest, la pondération correspond au paramètre `class_weight="balanced"` ; pour XGBoost, au paramètre `scale_pos_weight`, égal au rapport entre le nombre de transactions légitimes et le nombre de fraudes.
+
+## 4.2 Ce que chaque stratégie fait aux données
+
+Pour visualiser l'effet des stratégies, nous les avons appliquées à un pli d'entraînement, puis représenté le résultat sur les deux variables les plus discriminantes identifiées lors de l'analyse exploratoire (V14 et V10). Nous avons également tracé la frontière de décision (au seuil de 0,5) d'une régression logistique ajustée sur ces deux variables seulement.
+
+![Échantillon d'entraînement après chaque stratégie et frontière de décision d'une régression logistique sur (V14, V10). Trait gris pointillé : frontière sans traitement.](../reports/figures/strat_illustration_2d.png)
+
+Sans traitement, la frontière est très proche des fraudes : le modèle ne prédit une fraude que lorsqu'il en est presque certain, car les transactions légitimes sont 600 fois plus nombreuses. Avec chacune des quatre stratégies, la frontière se déplace vers les transactions légitimes, presque **parallèlement** à elle-même. L'orientation de la frontière, qui traduit l'importance relative des variables, change donc peu : c'est surtout sa position qui change. Le modèle détecte davantage de fraudes, au prix d'un plus grand nombre de fausses alertes.
+
+On observe aussi que SMOTE remplit l'enveloppe des fraudes, y compris dans les zones situées entre l'amas principal de fraudes et les fraudes dispersées parmi les transactions légitimes. Le principe de SMOTE l'explique : un point synthétique est tiré au hasard sur le segment qui relie une fraude à l'une de ses voisines frauduleuses, sans jamais tenir compte des transactions légitimes. Si une fraude est isolée au milieu de transactions légitimes, ses voisines frauduleuses peuvent être éloignées, et les points synthétiques sont alors créés en pleine zone légitime.
+
+![Construction des points synthétiques de SMOTE pour une fraude située dans l'amas principal (à gauche, zoom) et pour une fraude dispersée (à droite).](../reports/figures/strat_smote_zoom.png)
+
+Cette figure n'est qu'une projection en deux dimensions : les segments sont tracés dans l'espace complet à 29 variables, et deux points proches sur la figure peuvent être éloignés dans cet espace.
+
+## 4.3 Résultats
+
+```{python}
+def grille(metric):
+    return pd.DataFrame({STRAT_LABELS[s]: {MODEL_LABELS[m]: results[(m, s)].metrics[metric].mean() for m in MODELES}
+                         for s in STRATEGIES})
+
+fig, axes = plt.subplots(2, 2, figsize=(14, 7))
+for ax, (metric, titre) in zip(axes.flat, [("pr_auc", "PR-AUC (indépendante du seuil)"), ("f1", "F1 au seuil 0,5"),
+                                           ("recall", "Rappel au seuil 0,5"), ("precision", "Précision au seuil 0,5")]):
+    sns.heatmap(grille(metric), annot=True, fmt=".2f", cmap="viridis", vmin=0, vmax=1, ax=ax, cbar=False)
+    ax.set_title(titre); ax.tick_params(axis="x", rotation=20)
+fig.tight_layout(); plt.show()
+```
+
+Le tableau ci-dessous compare chaque stratégie à la référence sans traitement, pour le même modèle et sur les mêmes plis : écart moyen de la métrique, nombre de plis (sur 15) où la stratégie fait mieux, et p-value du test t corrigé de Nadeau et Bengio.
+
+```{python}
+tests = []
+for m in MODELES:
+    for s in STRATEGIES[1:]:
+        ligne = {"modèle": MODEL_LABELS[m], "stratégie": STRAT_LABELS[s]}
+        for metric, lab in [("pr_auc", "PR-AUC"), ("f1", "F1 @0,5")]:
+            t = paired_test(results[(m, s)], results[(m, "sans")], metric)
+            ligne |= {f"{lab} : écart": t["diff_moy"], f"{lab} : plis gagnés": t["plis_a_gagne"],
+                      f"{lab} : p-value": t["p_value"]}
+        tests.append(ligne)
+pd.DataFrame(tests).set_index(["modèle", "stratégie"]).style.format(
+    {c: "{:+.3f}" for c in ["PR-AUC : écart", "F1 @0,5 : écart"]} |
+    {c: "{:.3f}" for c in ["PR-AUC : p-value", "F1 @0,5 : p-value"]})
+```
+
+Plusieurs constats se dégagent.
+
+**Aucune stratégie n'améliore la capacité de classement des modèles.** Pour les trois modèles, la pondération, le sur-échantillonnage aléatoire et SMOTE donnent une PR-AUC indiscernable de celle obtenue sans traitement (écarts inférieurs à 0,02, p-values supérieures à 0,24). Le sous-échantillonnage aléatoire la **dégrade** nettement, sur les 15 plis et pour les trois modèles (de −0,10 à −0,15). En ne conservant qu'environ 300 transactions légitimes sur 181 000, le modèle perd l'essentiel de l'information sur la forme de la classe légitime : c'est la perte d'information évoquée dans le sujet, ici mesurée.
+
+**Au seuil de 0,5, en revanche, les effets sont considérables, surtout pour la régression logistique.** Rééquilibrée, elle détecte 91 % des fraudes, mais sa précision tombe à 6 % : environ 17 fausses alertes pour une fraude détectée. Son F1 chute de 0,72 à 0,11. Les modèles d'arbres sont beaucoup moins sensibles à la pondération et au sur-échantillonnage aléatoire : leurs probabilités sont, pour la plupart des transactions, déjà proches de 0 ou de 1, si bien que le changement de proportion des classes déplace peu de transactions de part et d'autre de 0,5. SMOTE fait exception pour XGBoost, dont la précision passe de 0,95 à 0,64 : le *boosting*, qui se concentre sur les points mal classés, s'ajuste aux fraudes synthétiques placées dans les zones légitimes.
+
+## 4.4 Courbes précision-rappel
+
+La courbe précision-rappel représente, pour tous les seuils possibles, le compromis entre la proportion de fraudes détectées (rappel) et la proportion de vraies fraudes parmi les alertes (précision). Les points indiquent la position de chaque stratégie au seuil de 0,5.
+
+```{python}
+fig, axes = plt.subplots(1, 3, figsize=(18, 5.5), sharey=True)
+for ax, m in zip(axes, MODELES):
+    for s in STRATEGIES:
+        p = oof(results[(m, s)])
+        prec, rec, _ = precision_recall_curve(p["y_true"], p["proba"])
+        mt = compute_metrics(p["y_true"], p["proba"])
+        ax.plot(rec, prec, color=STRAT_COLORS[s], lw=1.5, label=f"{STRAT_LABELS[s]} (AP {mt['pr_auc']:.3f})")
+        ax.scatter(mt["recall"], mt["precision"], color=STRAT_COLORS[s], s=70, edgecolor="black", zorder=3)
+    ax.set(title=MODEL_LABELS[m], xlabel="Rappel", xlim=(0, 1), ylim=(0, 1.02))
+    ax.legend(loc="lower left", fontsize=8)
+axes[0].set_ylabel("Précision")
+fig.tight_layout(); plt.show()
+```
+
+Pour la pondération, le sur-échantillonnage aléatoire et SMOTE, les courbes sont presque superposées à celle obtenue sans traitement : c'est surtout le **point de fonctionnement** au seuil de 0,5 qui se déplace le long de la courbe. Pour la régression logistique, il glisse vers la zone de rappel élevé et de précision très faible. Seul le sous-échantillonnage aléatoire produit une courbe nettement en dessous des autres.
+
+## 4.5 Rééquilibrer revient surtout à déplacer le seuil
+
+Ces résultats suggèrent que l'effet principal du rééquilibrage est de modifier le seuil de décision implicite, plutôt que d'améliorer le modèle. Pour une régression logistique, cette intuition a une justification théorique : multiplier le poids des fraudes par $w$ (ou les dupliquer $w$ fois) multiplie approximativement la cote prédite $p/(1-p)$ par $w$, soit
+
+$$\operatorname{logit}(p_{\text{rééquilibré}}) \approx \operatorname{logit}(p_{\text{sans traitement}}) + \log w .$$
+
+Le modèle rééquilibré au seuil de 0,5 se comporterait alors comme le modèle sans traitement à un seuil beaucoup plus bas. Nous l'avons vérifié sur un pli, en comparant les scores de chaque transaction avec et sans rééquilibrage.
+
+![Scores (logit de la probabilité) de la régression logistique avec chaque stratégie en fonction des scores sans traitement, sur un pli de validation. Trait noir : décalage théorique de log w.](../reports/figures/strat_decalage_logit.png)
+
+Les scores obtenus avec rééquilibrage sont presque une simple translation des scores sans traitement. Le décalage observé (environ 4,8) est un peu plus faible que la valeur théorique $\log w \approx 6,4$, ce qu'expliquent la pénalité L2 et le fait que le modèle n'est qu'une approximation. Mais pour la décision, seul compte l'**ordre** des transactions : il est presque inchangé.
+
+Pour le confirmer, nous avons comparé chaque stratégie au modèle sans traitement **à nombre d'alertes égal**. Pour chaque stratégie, on compte les alertes levées au seuil de 0,5, puis on choisit le seuil du modèle sans traitement qui lève exactement le même nombre d'alertes (prédictions hors pli sur l'ensemble de l'échantillon d'entraînement, 378 fraudes).
+
+```{python}
+comparaison = []
+for m in MODELES:
+    p0 = oof(results[(m, "sans")]).set_index("index").sort_index()
+    for s in STRATEGIES[1:]:
+        ps = oof(results[(m, s)]).set_index("index").sort_index()
+        k = int((ps["proba"] >= 0.5).sum())
+        seuil = np.sort(p0["proba"].to_numpy())[::-1][k - 1]
+        comparaison.append({"modèle": MODEL_LABELS[m], "stratégie": STRAT_LABELS[s], "alertes": k,
+                            "fraudes détectées : stratégie au seuil 0,5": compute_metrics(ps["y_true"], ps["proba"])["tp"],
+                            "fraudes détectées : sans traitement, même nombre d'alertes": compute_metrics(p0["y_true"], p0["proba"], seuil)["tp"],
+                            "seuil équivalent sans traitement": seuil})
+pd.DataFrame(comparaison).set_index(["modèle", "stratégie"]).style.format({"seuil équivalent sans traitement": "{:.4f}"})
+```
+
+À nombre d'alertes égal, les deux colonnes « fraudes détectées » sont très proches. La régression logistique pondérée lève environ 6 000 alertes et détecte 343 fraudes ; la régression logistique sans traitement, avec un seuil abaissé à 0,002, lève le même nombre d'alertes et détecte 335 fraudes. La différence (8 fraudes sur 378, soit 2 points de rappel) est faible au regard de l'effet du seuil lui-même. Pour les arbres, les écarts sont de quelques fraudes, et le plus souvent à l'avantage du modèle sans traitement. **Le rééquilibrage choisit donc implicitement un seuil**, et le même point de fonctionnement peut être obtenu, à peu de choses près, sans rééquilibrer, en abaissant le seuil.
+
+## 4.6 Comparaison au seuil optimal
+
+Si l'effet principal des stratégies est de déplacer le seuil, les écarts entre stratégies devraient se réduire fortement lorsque l'on choisit, pour chacune, le seuil qui maximise le F1.
+
+```{python}
+rows = []
+for (m, s), r in results.items():
+    p = oof(r)
+    prec, rec, thr = precision_recall_curve(p["y_true"], p["proba"])
+    f1 = 2 * prec * rec / np.clip(prec + rec, 1e-12, None)
+    b = int(np.argmax(f1[:-1]))
+    rows.append({"modèle": MODEL_LABELS[m], "stratégie": STRAT_LABELS[s],
+                 "F1 @0,5": compute_metrics(p["y_true"], p["proba"])["f1"], "F1 @seuil oracle": f1[b]})
+oracle = pd.DataFrame(rows).pivot_table(index="stratégie", columns="modèle", values=["F1 @0,5", "F1 @seuil oracle"])
+oracle.reindex([STRAT_LABELS[s] for s in STRATEGIES]).round(3)
+```
+
+Une fois le seuil choisi, les écarts de F1 entre « sans traitement », pondération, sur-échantillonnage aléatoire et SMOTE se réduisent à quelques centièmes, alors qu'ils atteignaient 0,6 au seuil de 0,5 pour la régression logistique. Pour les arbres, la version sans traitement reste au niveau des meilleures. Pour la régression logistique, les versions rééquilibrées sont légèrement au-dessus (F1 de 0,81 contre 0,78), ce qui rejoint le petit avantage observé à nombre d'alertes égal ; cet écart reste à confirmer avec un seuil choisi hors échantillon. Le sous-échantillonnage aléatoire reste en retrait, comme sa PR-AUC le laissait prévoir. Ces F1 sont optimistes, puisque le seuil est choisi sur les données mêmes qui servent à l'évaluer ; nous les utilisons seulement pour comparer les stratégies entre elles. Pour la régression logistique rééquilibrée, le seuil optimal est très proche de 1, ce qui le rend fragile : ce point sera repris lors du choix du seuil sur des données de validation.
+
+## 4.7 Coût de calcul
+
+```{python}
+cout = pd.DataFrame([{"modèle": MODEL_LABELS[m], "stratégie": STRAT_LABELS[s],
+                      "lignes vues": int(r.metrics["n_train_vu"].mean()),
+                      "fraudes vues": int(r.metrics["n_fraudes_vues"].mean()),
+                      "temps / pli (s)": round(r.metrics["fit_time_s"].mean(), 1)}
+                     for (m, s), r in results.items()])
+cout.pivot_table(index="stratégie", columns="modèle", values="temps / pli (s)").reindex(
+    [STRAT_LABELS[s] for s in STRATEGIES]).join(
+    cout.groupby("stratégie")[["lignes vues", "fraudes vues"]].first())
+```
+
+Le sur-échantillonnage aléatoire et SMOTE doublent la taille de l'échantillon d'entraînement, ce qui allonge le temps de calcul (jusqu'à 14 minutes par pli pour la Random Forest avec SMOTE, contre 8 minutes sans traitement), sans aucun gain de performance. La pondération ne coûte rien et accélère même la Random Forest. Le sous-échantillonnage aléatoire est de loin le plus rapide, puisque le modèle n'est entraîné que sur environ 600 transactions, mais c'est aussi la seule stratégie qui dégrade le classement.
+
+
+# 5. Bilan provisoire et suite de l'étude
+
+À ce stade, sur ce jeu de données et avec ces trois modèles :
+
+1. **Le choix du modèle compte davantage que la stratégie de rééquilibrage.** Les modèles d'arbres dépassent la régression logistique d'environ 0,09 de PR-AUC sur tous les plis, alors qu'aucune stratégie de rééquilibrage ne modifie significativement la PR-AUC, sauf le sous-échantillonnage aléatoire qui la dégrade.
+2. **L'effet principal du rééquilibrage est de déplacer le seuil de décision.** À nombre d'alertes égal, un modèle rééquilibré détecte presque autant de fraudes que le modèle sans traitement avec un seuil abaissé.
+3. **Juger une stratégie au seuil de 0,5 peut être trompeur.** Selon le modèle, le rééquilibrage paraît soit « détruire » la régression logistique (F1 de 0,72 à 0,11), soit n'avoir aucun effet sur les arbres, alors que dans les deux cas il change surtout le compromis entre rappel et précision.
+
+Ces conclusions ont des limites : un seul niveau de rééquilibrage a été testé (l'équilibre complet), les hyperparamètres n'ont pas été adaptés aux échantillons très réduits du sous-échantillonnage, et le F1 au seuil optimal est optimiste. La suite de l'étude portera sur :
+
+- l'effet du niveau de rééquilibrage (proportion de fraudes visée de 1 % à 50 %) ;
+- le choix du seuil sur des données de validation, puis son application à l'échantillon de test ;
+- une typologie des fraudes (« sûres », « en frontière », « rares », « isolées ») fondée sur leurs plus proches voisins, pour comprendre sur quelles fraudes chaque méthode fait gagner ou perdre du rappel, et des méthodes plus ciblées (ADASYN, Borderline-SMOTE, méthodes de nettoyage) ;
+- la robustesse des résultats dans le temps (entraînement sur le premier jour, test sur le second).

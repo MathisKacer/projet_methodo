@@ -96,3 +96,15 @@ stratégies × modèles, prévoir ≈ 8 min par stratégie pour la RF, et plus a
   RandomUnderSampler}, puis effet de `sampling_strategy`.
 - Outils à ajouter : test apparié de Nadeau et Bengio ; typologie k-NN des fraudes du train.
 - Retester `use_hour=True` avec XGBoost (D4).
+
+## 2026-12-10 — Note d'étape Quarto (`notebooks/note_etape.qmd`)
+
+- Rendu réparé (`quarto render notebooks/note_etape.qmd`) : mélange `df` / `df_clean` (KeyError `hour`),
+  chemin de l'image t-SNE, en-tête YAML (fr, toc, `embed-resources`, `echo: false`).
+- Parties 2 à 5 ajoutées (protocole, modèles de référence, 5 stratégies, bilan). **Aucun réentraînement** :
+  tout vient de `CVResult.load` (15 résultats de `data/results/`) et des figures `strat_*.png` déjà produites.
+  Rendu complet ≈ 1 min.
+- Chiffres nouveaux, calculés sur les prédictions hors pli de la répétition 0 (378 fraudes) :
+  à nombre d'alertes égal (≈ 6 000), LogReg pondérée 343 fraudes contre 335 pour LogReg sans traitement
+  au seuil 0,0022 ; pour les arbres, « sans » fait jeu égal ou mieux de 1 à 5 fraudes.
+  F1 au seuil oracle : LogReg rééquilibrée 0,81 contre 0,78 sans traitement (seuil oracle ≈ 1 : fragile).
