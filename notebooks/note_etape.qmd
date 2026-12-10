@@ -213,14 +213,19 @@ Les **mêmes plis** sont utilisés pour tous les modèles et toutes les stratég
 
 ## 2.2 Prétraitement
 
-Toutes les étapes de transformation des données sont regroupées dans un *pipeline*, ajusté uniquement sur les plis d'entraînement :
+Toutes les étapes de transformation des données sont regroupées dans un *pipeline* :
 
 1. la variable « Amount » est transformée par $\log(1 + x)$ pour réduire sa forte asymétrie ;
 2. toutes les variables sont standardisées (centrées et réduites) ;
 3. la méthode de rééchantillonnage est éventuellement appliquée ;
 4. le modèle est entraîné.
 
-La variable « Time » brute est retirée : c'est un compteur qui augmente sur les deux jours, et non une caractéristique de la transaction. Le point essentiel de ce protocole est que le **rééchantillonnage n'est appliqué qu'aux données d'entraînement de chaque pli**. Le pli de validation conserve la distribution réelle (0,17 % de fraudes). Rééchantillonner avant le découpage ferait apparaître dans la validation des fraudes dupliquées ou synthétiques construites à partir de fraudes d'entraînement, et fausserait l'évaluation.
+La variable « Time » brute est retirée : c'est un compteur qui augmente sur les deux jours, et non une caractéristique de la transaction.
+
+Les étapes 1 et 2 ne jouent pas le même rôle que l'étape 3 :
+
+- **la transformation et la standardisation s'appliquent à toutes les données**, y compris au pli de validation, à l'échantillon de test et à toute nouvelle transaction à classer, car le modèle a besoin de variables exprimées sur la même échelle que celles sur lesquelles il a été entraîné. En revanche, leurs paramètres (moyenne et écart-type de chaque variable) sont **calculés uniquement sur les données d'entraînement**, puis réutilisés tels quels pour transformer les autres données. Calculer ces paramètres sur l'ensemble des données ferait entrer dans le modèle une information provenant de la validation ;
+- **le rééchantillonnage n'est appliqué qu'aux données d'entraînement de chaque pli**. Lors de la prédiction, cette étape est ignorée : une transaction à classer n'est ni dupliquée ni supprimée, et le pli de validation conserve la distribution réelle (0,17 % de fraudes). Rééchantillonner avant le découpage ferait apparaître dans la validation des fraudes dupliquées ou synthétiques construites à partir de fraudes d'entraînement, et fausserait l'évaluation.
 
 ## 2.3 Les trois modèles
 
@@ -267,7 +272,6 @@ def tableau(cles, metriques):
 ref = tableau([(m, "sans") for m in MODELES], ["pr_auc", "roc_auc", "precision", "recall", "f1"])
 ref.index = [MODEL_LABELS[m] for m in MODELES]
 ref.columns = ["PR-AUC", "ROC-AUC", "Précision @0,5", "Rappel @0,5", "F1 @0,5"]
-ref["Temps / pli (s)"] = [round(results[(m, "sans")].metrics["fit_time_s"].mean(), 1) for m in MODELES]
 ref
 ```
 
@@ -300,33 +304,18 @@ fig.tight_layout(); plt.show()
 
 La PR-AUC varie d'un pli à l'autre (de l'ordre de ± 0,04), ce qui reflète le petit nombre de fraudes par pli. En revanche, les traits gris montrent que les variations sont communes aux trois modèles : certains plis sont plus difficiles que d'autres pour tous. La comparaison appariée est donc beaucoup plus précise. Les deux modèles d'arbres battent la régression logistique sur les 15 plis (+0,09 à +0,10 de PR-AUC). L'écart entre XGBoost et la Random Forest est en revanche faible (+0,012 en moyenne) et n'est pas significatif.
 
-## 3.3 Le seuil de 0,5 est-il adapté ?
+## 3.3 Pourquoi s'intéresser au seuil de décision ?
 
-Un classifieur probabiliste attribue à chaque transaction une probabilité de fraude ; la décision « fraude » est prise lorsque cette probabilité dépasse un seuil, par défaut 0,5. Ce choix n'a rien d'évident lorsque les classes sont déséquilibrées : un modèle entraîné sur 0,17 % de fraudes apprend qu'une fraude est a priori très improbable, et attribue des probabilités faibles aux fraudes ambiguës.
+Un classifieur probabiliste attribue à chaque transaction une probabilité d'être frauduleuse. La décision « fraude » ou « légitime » n'est prise qu'ensuite, en comparant cette probabilité à un seuil, fixé par défaut à 0,5. Ce seuil est un choix distinct du modèle : le même modèle, avec le même classement des transactions, peut conduire à des décisions très différentes selon le seuil retenu.
 
-```{python}
-fig, axes = plt.subplots(1, 3, figsize=(15, 4), sharey=True)
-rows = []
-for ax, m in zip(axes, MODELES):
-    p = oof(results[(m, "sans")])
-    prec, rec, thr = precision_recall_curve(p["y_true"], p["proba"])
-    f1 = 2 * prec * rec / np.clip(prec + rec, 1e-12, None)
-    ax.plot(thr, prec[:-1], label="précision")
-    ax.plot(thr, rec[:-1], label="rappel")
-    ax.plot(thr, f1[:-1], label="F1", color="black")
-    best = np.argmax(f1[:-1])
-    ax.axvline(0.5, color="grey", ls="--", lw=1)
-    ax.axvline(thr[best], color="red", ls=":", lw=1)
-    ax.set(xscale="log", xlabel="Seuil (échelle log)", title=MODEL_LABELS[m])
-    m05, mb = compute_metrics(p["y_true"], p["proba"], 0.5), compute_metrics(p["y_true"], p["proba"], thr[best])
-    rows.append({"modèle": MODEL_LABELS[m], "F1 @0,5": m05["f1"], "seuil oracle": thr[best],
-                 "F1 @oracle": mb["f1"], "rappel @0,5": m05["recall"], "rappel @oracle": mb["recall"]})
-axes[0].set_ylabel("Valeur"); axes[0].legend()
-fig.tight_layout(); plt.show()
-pd.DataFrame(rows).set_index("modèle").round(3)
-```
+Faire varier le seuil revient à arbitrer entre deux types d'erreurs. Un seuil bas signale davantage de transactions : on détecte plus de fraudes (le rappel augmente), mais on déclenche aussi plus de fausses alertes (la précision diminue). Un seuil élevé produit l'effet inverse. Il n'existe donc pas de seuil « correct » dans l'absolu : il dépend de ce que l'on cherche à privilégier.
 
-Le « seuil oracle » (en pointillés rouges) est celui qui maximise le F1 sur les prédictions de validation. Il est choisi sur les données mêmes qui servent à l'évaluer : il est donc optimiste, et sert seulement à mesurer ce que l'on perd en conservant 0,5. Le seuil de 0,5 coûte surtout à la régression logistique : son F1 passe de 0,72 à 0,78 avec un seuil d'environ 0,1, et son rappel de 0,61 à 0,78. Pour les arbres, 0,5 est presque optimal (gain de F1 inférieur à 0,01). Le choix du seuil sera traité explicitement dans la suite de l'étude, sur des données de validation.
+Le seuil de 0,5 n'a de justification que si les deux types d'erreurs ont le même coût et si les probabilités prédites sont bien calibrées. Aucune de ces deux conditions n'est réunie ici :
+
+- **les coûts sont asymétriques** : laisser passer une fraude fait perdre son montant à la banque ou au client, alors qu'une fausse alerte coûte surtout un contrôle et la gêne d'un client. Selon les capacités de contrôle disponibles, on peut préférer détecter plus de fraudes au prix de davantage d'alertes, ou l'inverse ;
+- **le déséquilibre tire les probabilités vers le bas** : un modèle entraîné sur 0,17 % de fraudes apprend qu'une fraude est a priori très improbable. Une transaction suspecte mais ambiguë peut alors recevoir une probabilité bien inférieure à 0,5, et ne jamais être signalée avec le seuil par défaut.
+
+C'est pourquoi nous distinguons dans cette étude deux questions : la capacité du modèle à **classer** les transactions, mesurée par la PR-AUC indépendamment de tout seuil, et la **décision** prise à un seuil donné, mesurée par la précision, le rappel ou le F1. Le seuil doit être choisi sur des données de validation, en fonction d'un objectif explicite (par exemple un F-score ou un coût), et jamais sur l'échantillon de test. Ce choix sera traité dans la suite de l'étude ; il éclaire aussi l'effet des méthodes de rééquilibrage, comme le montre la partie 4.
 
 ## 3.4 Les modèles ratent-ils les mêmes fraudes ?
 
@@ -430,83 +419,18 @@ fig.tight_layout(); plt.show()
 
 Pour la pondération, le sur-échantillonnage aléatoire et SMOTE, les courbes sont presque superposées à celle obtenue sans traitement : c'est surtout le **point de fonctionnement** au seuil de 0,5 qui se déplace le long de la courbe. Pour la régression logistique, il glisse vers la zone de rappel élevé et de précision très faible. Seul le sous-échantillonnage aléatoire produit une courbe nettement en dessous des autres.
 
-## 4.5 Rééquilibrer revient surtout à déplacer le seuil
-
-Ces résultats suggèrent que l'effet principal du rééquilibrage est de modifier le seuil de décision implicite, plutôt que d'améliorer le modèle. Pour une régression logistique, cette intuition a une justification théorique : multiplier le poids des fraudes par $w$ (ou les dupliquer $w$ fois) multiplie approximativement la cote prédite $p/(1-p)$ par $w$, soit
-
-$$\operatorname{logit}(p_{\text{rééquilibré}}) \approx \operatorname{logit}(p_{\text{sans traitement}}) + \log w .$$
-
-Le modèle rééquilibré au seuil de 0,5 se comporterait alors comme le modèle sans traitement à un seuil beaucoup plus bas. Nous l'avons vérifié sur un pli, en comparant les scores de chaque transaction avec et sans rééquilibrage.
-
-![Scores (logit de la probabilité) de la régression logistique avec chaque stratégie en fonction des scores sans traitement, sur un pli de validation. Trait noir : décalage théorique de log w.](../reports/figures/strat_decalage_logit.png)
-
-Les scores obtenus avec rééquilibrage sont presque une simple translation des scores sans traitement. Le décalage observé (environ 4,8) est un peu plus faible que la valeur théorique $\log w \approx 6,4$, ce qu'expliquent la pénalité L2 et le fait que le modèle n'est qu'une approximation. Mais pour la décision, seul compte l'**ordre** des transactions : il est presque inchangé.
-
-Pour le confirmer, nous avons comparé chaque stratégie au modèle sans traitement **à nombre d'alertes égal**. Pour chaque stratégie, on compte les alertes levées au seuil de 0,5, puis on choisit le seuil du modèle sans traitement qui lève exactement le même nombre d'alertes (prédictions hors pli sur l'ensemble de l'échantillon d'entraînement, 378 fraudes).
-
-```{python}
-comparaison = []
-for m in MODELES:
-    p0 = oof(results[(m, "sans")]).set_index("index").sort_index()
-    for s in STRATEGIES[1:]:
-        ps = oof(results[(m, s)]).set_index("index").sort_index()
-        k = int((ps["proba"] >= 0.5).sum())
-        seuil = np.sort(p0["proba"].to_numpy())[::-1][k - 1]
-        comparaison.append({"modèle": MODEL_LABELS[m], "stratégie": STRAT_LABELS[s], "alertes": k,
-                            "fraudes détectées : stratégie au seuil 0,5": compute_metrics(ps["y_true"], ps["proba"])["tp"],
-                            "fraudes détectées : sans traitement, même nombre d'alertes": compute_metrics(p0["y_true"], p0["proba"], seuil)["tp"],
-                            "seuil équivalent sans traitement": seuil})
-pd.DataFrame(comparaison).set_index(["modèle", "stratégie"]).style.format({"seuil équivalent sans traitement": "{:.4f}"})
-```
-
-À nombre d'alertes égal, les deux colonnes « fraudes détectées » sont très proches. La régression logistique pondérée lève environ 6 000 alertes et détecte 343 fraudes ; la régression logistique sans traitement, avec un seuil abaissé à 0,002, lève le même nombre d'alertes et détecte 335 fraudes. La différence (8 fraudes sur 378, soit 2 points de rappel) est faible au regard de l'effet du seuil lui-même. Pour les arbres, les écarts sont de quelques fraudes, et le plus souvent à l'avantage du modèle sans traitement. **Le rééquilibrage choisit donc implicitement un seuil**, et le même point de fonctionnement peut être obtenu, à peu de choses près, sans rééquilibrer, en abaissant le seuil.
-
-## 4.6 Comparaison au seuil optimal
-
-Si l'effet principal des stratégies est de déplacer le seuil, les écarts entre stratégies devraient se réduire fortement lorsque l'on choisit, pour chacune, le seuil qui maximise le F1.
-
-```{python}
-rows = []
-for (m, s), r in results.items():
-    p = oof(r)
-    prec, rec, thr = precision_recall_curve(p["y_true"], p["proba"])
-    f1 = 2 * prec * rec / np.clip(prec + rec, 1e-12, None)
-    b = int(np.argmax(f1[:-1]))
-    rows.append({"modèle": MODEL_LABELS[m], "stratégie": STRAT_LABELS[s],
-                 "F1 @0,5": compute_metrics(p["y_true"], p["proba"])["f1"], "F1 @seuil oracle": f1[b]})
-oracle = pd.DataFrame(rows).pivot_table(index="stratégie", columns="modèle", values=["F1 @0,5", "F1 @seuil oracle"])
-oracle.reindex([STRAT_LABELS[s] for s in STRATEGIES]).round(3)
-```
-
-Une fois le seuil choisi, les écarts de F1 entre « sans traitement », pondération, sur-échantillonnage aléatoire et SMOTE se réduisent à quelques centièmes, alors qu'ils atteignaient 0,6 au seuil de 0,5 pour la régression logistique. Pour les arbres, la version sans traitement reste au niveau des meilleures. Pour la régression logistique, les versions rééquilibrées sont légèrement au-dessus (F1 de 0,81 contre 0,78), ce qui rejoint le petit avantage observé à nombre d'alertes égal ; cet écart reste à confirmer avec un seuil choisi hors échantillon. Le sous-échantillonnage aléatoire reste en retrait, comme sa PR-AUC le laissait prévoir. Ces F1 sont optimistes, puisque le seuil est choisi sur les données mêmes qui servent à l'évaluer ; nous les utilisons seulement pour comparer les stratégies entre elles. Pour la régression logistique rééquilibrée, le seuil optimal est très proche de 1, ce qui le rend fragile : ce point sera repris lors du choix du seuil sur des données de validation.
-
-## 4.7 Coût de calcul
-
-```{python}
-cout = pd.DataFrame([{"modèle": MODEL_LABELS[m], "stratégie": STRAT_LABELS[s],
-                      "lignes vues": int(r.metrics["n_train_vu"].mean()),
-                      "fraudes vues": int(r.metrics["n_fraudes_vues"].mean()),
-                      "temps / pli (s)": round(r.metrics["fit_time_s"].mean(), 1)}
-                     for (m, s), r in results.items()])
-cout.pivot_table(index="stratégie", columns="modèle", values="temps / pli (s)").reindex(
-    [STRAT_LABELS[s] for s in STRATEGIES]).join(
-    cout.groupby("stratégie")[["lignes vues", "fraudes vues"]].first())
-```
-
-Le sur-échantillonnage aléatoire et SMOTE doublent la taille de l'échantillon d'entraînement, ce qui allonge le temps de calcul (jusqu'à 14 minutes par pli pour la Random Forest avec SMOTE, contre 8 minutes sans traitement), sans aucun gain de performance. La pondération ne coûte rien et accélère même la Random Forest. Le sous-échantillonnage aléatoire est de loin le plus rapide, puisque le modèle n'est entraîné que sur environ 600 transactions, mais c'est aussi la seule stratégie qui dégrade le classement.
-
-
 # 5. Bilan provisoire et suite de l'étude
 
 À ce stade, sur ce jeu de données et avec ces trois modèles :
 
 1. **Le choix du modèle compte davantage que la stratégie de rééquilibrage.** Les modèles d'arbres dépassent la régression logistique d'environ 0,09 de PR-AUC sur tous les plis, alors qu'aucune stratégie de rééquilibrage ne modifie significativement la PR-AUC, sauf le sous-échantillonnage aléatoire qui la dégrade.
-2. **L'effet principal du rééquilibrage est de déplacer le seuil de décision.** À nombre d'alertes égal, un modèle rééquilibré détecte presque autant de fraudes que le modèle sans traitement avec un seuil abaissé.
+2. **L'effet principal du rééquilibrage semble être de déplacer le seuil de décision.** Les courbes précision-rappel des modèles rééquilibrés sont presque superposées à celles des modèles sans traitement : seul le point de fonctionnement au seuil de 0,5 se déplace le long de la courbe. Cette hypothèse sera vérifiée plus précisément dans la suite de l'étude.
 3. **Juger une stratégie au seuil de 0,5 peut être trompeur.** Selon le modèle, le rééquilibrage paraît soit « détruire » la régression logistique (F1 de 0,72 à 0,11), soit n'avoir aucun effet sur les arbres, alors que dans les deux cas il change surtout le compromis entre rappel et précision.
 
-Ces conclusions ont des limites : un seul niveau de rééquilibrage a été testé (l'équilibre complet), les hyperparamètres n'ont pas été adaptés aux échantillons très réduits du sous-échantillonnage, et le F1 au seuil optimal est optimiste. La suite de l'étude portera sur :
+Ces conclusions ont des limites : un seul niveau de rééquilibrage a été testé (l'équilibre complet), et les hyperparamètres n'ont pas été adaptés aux échantillons très réduits du sous-échantillonnage. La suite de l'étude portera sur :
 
 - l'effet du niveau de rééquilibrage (proportion de fraudes visée de 1 % à 50 %) ;
 - le choix du seuil sur des données de validation, puis son application à l'échantillon de test ;
-- une typologie des fraudes (« sûres », « en frontière », « rares », « isolées ») fondée sur leurs plus proches voisins, pour comprendre sur quelles fraudes chaque méthode fait gagner ou perdre du rappel, et des méthodes plus ciblées (ADASYN, Borderline-SMOTE, méthodes de nettoyage) ;
+- les méthodes de rééchantillonnage citées par le sujet et non encore testées : **ADASYN** et Borderline-SMOTE (méthodes synthétiques qui tiennent compte des transactions légitimes voisines), les méthodes de nettoyage (Tomek Links, Edited Nearest Neighbours, NearMiss) et les méthodes hybrides (SMOTE + ENN, SMOTE + Tomek Links) ;
+- une typologie des fraudes (« sûres », « en frontière », « rares », « isolées ») fondée sur leurs plus proches voisins, pour comprendre sur quelles fraudes chaque méthode fait gagner ou perdre du rappel ;
 - la robustesse des résultats dans le temps (entraînement sur le premier jour, test sur le second).
