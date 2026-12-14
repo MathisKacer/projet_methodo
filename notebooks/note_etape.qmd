@@ -215,12 +215,23 @@ Les **mêmes plis** sont utilisés pour tous les modèles et toutes les stratég
 
 Toutes les étapes de transformation des données sont regroupées dans un *pipeline* :
 
-1. la variable « Amount » est transformée par $\log(1 + x)$ pour réduire sa forte asymétrie ;
-2. toutes les variables sont standardisées (centrées et réduites) ;
+1. la variable « Amount » est transformée par $\log(1 + x)$ ;
+2. toutes les variables, y compris « Amount » après sa transformation, sont standardisées (centrées et réduites) ;
 3. la méthode de rééchantillonnage est éventuellement appliquée ;
 4. le modèle est entraîné.
 
 La variable « Time » brute est retirée : c'est un compteur qui augmente sur les deux jours, et non une caractéristique de la transaction.
+
+**Pourquoi un logarithme sur « Amount » en plus de la standardisation ?** La standardisation est une transformation linéaire : elle change l'échelle d'une variable, mais pas la forme de sa distribution. Or « Amount » est très asymétrique : la médiane est de 22 €, la moyenne de 88 € et le maximum de 25 691 € (coefficient d'asymétrie de 17). Après une simple standardisation, la moitié des transactions aurait une valeur inférieure à −0,27, tandis que la plus grosse atteindrait 102. Cela pose deux problèmes :
+
+- pour la **régression logistique**, l'effet du montant sur le score est linéaire. Son coefficient serait alors déterminé par quelques très grosses transactions, et une différence entre 1 € et 10 € ne compterait presque pas ;
+- pour **SMOTE**, qui crée des points synthétiques à partir des plus proches voisins au sens de la distance euclidienne, les quelques montants extrêmes domineraient le calcul des distances.
+
+Le logarithme ramène les écarts relatifs à des écarts constants : passer de 1 € à 10 € pèse autant que passer de 100 € à 1 000 €, ce qui est une façon plus naturelle de comparer des montants. Après transformation, la distribution est presque symétrique (coefficient d'asymétrie de 0,16) et la plus grande valeur standardisée n'est plus que de 4,2. On utilise $\log(1 + x)$ plutôt que $\log(x)$ car certaines transactions ont un montant nul (5 % des fraudes) : $\log(1 + 0) = 0$, alors que $\log(0)$ n'est pas défini.
+
+Les variables V1 à V28 ne sont pas transformées par un logarithme. Ce sont des composantes principales, centrées et prenant des valeurs négatives comme positives, auxquelles le logarithme ne s'applique pas directement. Surtout, l'analyse exploratoire a montré que le signal discriminant se trouve dans leurs valeurs extrêmes : écraser ces queues de distribution affaiblirait ce qui distingue les fraudes. Elles sont en revanche standardisées, car l'ACP ne les a pas mises à la même échelle (écart-type de 1,95 pour V1 contre 0,33 pour V28).
+
+Enfin, ces transformations n'ont d'effet que sur la régression logistique et sur les méthodes fondées sur des distances, comme SMOTE. La Random Forest et XGBoost reposent sur des arbres de décision, qui ne tiennent compte que de l'ordre des valeurs, que ni le logarithme ni la standardisation ne modifient. C'est aussi pour cette raison que la standardisation est placée avant le rééchantillonnage dans le pipeline : SMOTE doit calculer ses distances sur des variables comparables.
 
 Les étapes 1 et 2 ne jouent pas le même rôle que l'étape 3 :
 
@@ -238,6 +249,19 @@ Le sujet demande de distinguer l'effet de l'algorithme de classification de celu
 | XGBoost | non linéaire, arbres construits successivement pour corriger les erreurs des précédents (*boosting*) | 300 arbres de profondeur 6, pas de 0,05 |
 
 Les hyperparamètres sont fixés a priori, à des valeurs usuelles, et sont **identiques pour toutes les stratégies**. Optimiser les réglages séparément pour chaque couple (modèle, stratégie) mélangerait l'effet du réglage et celui du rééquilibrage.
+
+**La pénalisation L2 de la régression logistique.** La régression logistique est estimée avec une pénalité L2 (dite *ridge*), qui ajoute à la fonction de perte un terme proportionnel à la somme des carrés des coefficients, et pousse ainsi les coefficients vers 0. C'est le réglage par défaut de scikit-learn (C = 1, où C est l'inverse de la force de la pénalité). Ce choix présente plusieurs avantages dans notre situation :
+
+- **il garantit une solution stable** : une grande partie des fraudes forme un groupe presque parfaitement séparé des transactions légitimes. Dans ce cas, la régression logistique non pénalisée n'a pas de solution finie (la vraisemblance augmente indéfiniment lorsque les coefficients grandissent), et l'estimation devient instable. La pénalité L2 assure l'existence d'une solution unique ;
+- **il traite toutes les variables de la même façon**, puisque celles-ci sont standardisées au préalable ;
+- **il n'élimine aucune variable** : contrairement à la pénalité L1 (*lasso*), qui annule certains coefficients, la pénalité L2 se contente de les réduire. Avec seulement 29 variables, peu corrélées entre elles, une sélection de variables n'est pas nécessaire ;
+- **son effet reste faible sur les données complètes** : avec environ 180 000 transactions d'entraînement, le terme de pénalité pèse peu face à la vraisemblance, et le modèle obtenu est proche du modèle non pénalisé.
+
+Il a aussi des inconvénients :
+
+- **la force de la pénalité dépend de la taille de l'échantillon d'entraînement**. Dans scikit-learn, la pénalité est fixe alors que la vraisemblance est une somme sur les observations. À C égal, la pénalité pèse donc environ deux fois moins avec le sur-échantillonnage aléatoire ou SMOTE (échantillon doublé), et environ 300 fois plus avec le sous-échantillonnage aléatoire (environ 600 transactions seulement). Les stratégies ne sont donc pas comparées avec exactement le même degré de régularisation, et la mauvaise performance du sous-échantillonnage pour la régression logistique pourrait en partie venir d'une pénalité trop forte, et pas seulement de la perte d'information ;
+- **les coefficients sont biaisés vers 0**, et les probabilités prédites légèrement tirées vers la moyenne, ce qui complique leur interprétation directe ;
+- **la valeur C = 1 n'a pas été optimisée**. Ce choix est volontaire (mêmes réglages pour toutes les stratégies), mais il pourrait être vérifié en comparant quelques valeurs de C, ou une pénalité L1, qui aurait l'avantage d'indiquer quelles variables le modèle juge inutiles.
 
 Le critère principal de comparaison est l'**aire sous la courbe précision-rappel** (PR-AUC, ou *average precision*). Elle mesure la capacité du modèle à placer les fraudes en tête de son classement, indépendamment du seuil de décision. Contrairement à l'aire sous la courbe ROC, elle reste exigeante lorsque les fraudes sont très rares, car elle repose sur la précision : une valeur de référence obtenue au hasard vaut 0,0017 (la proportion de fraudes), contre 0,5 pour la ROC-AUC. Nous rapportons aussi la précision, le rappel et le F1 au seuil de 0,5, qui décrivent la décision effectivement prise par le modèle.
 

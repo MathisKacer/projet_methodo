@@ -40,3 +40,11 @@ Classés par intérêt **pour la question de l'étude** (comprendre le rééquil
 Plus tard, pour l'étape seuil et coûts : `CalibratedClassifierCV` (calibration isotone ou sigmoïde)
 et la correction analytique des probabilités après sous-échantillonnage (Dal Pozzolo et al., 2015) :
 p = β p_s / (β p_s − p_s + 1), avec β le taux de sous-échantillonnage des légitimes.
+
+## Pénalité L2 de la LogReg et rééchantillonnage (noté le 2026-12-10, non testé)
+
+C = 1 est le défaut de scikit-learn, pas un choix optimisé. La pénalité est fixe alors que la perte est
+une somme sur les lignes : à C égal, elle pèse ≈ 2 fois moins avec ROS/SMOTE (≈ 362 600 lignes) et
+≈ 300 fois plus avec RUS (≈ 600 lignes). Hypothèse : une partie de la chute de PR-AUC de LogReg + RUS
+(−0,15) vient de cette sur-régularisation. Test rapide possible : `quick_evaluate` avec C ∈ {1, 100}
+et pénalité L1, en référence et en RUS. Explication rédigée dans la note d'étape (fin de 2.3).
