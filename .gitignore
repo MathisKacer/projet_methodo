@@ -227,3 +227,6 @@ data/
 *.csv
 *.parquet
 *.zip
+
+/.quarto/
+**/*.quarto_ipynb
